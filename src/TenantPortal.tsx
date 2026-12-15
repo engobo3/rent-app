@@ -8,6 +8,7 @@ import { recordTime } from './dateUtils';
 import toast, { Toaster } from 'react-hot-toast';
 import { PaymentModal } from './PaymentModal';
 import { MobileMoneyModal } from './MobileMoneyModal';
+import { MOBILE_MONEY_ENABLED } from './paymentConfig';
 import { SignaturePad } from './SignaturePad';
 import { LanguageSwitcher } from './LanguageSwitcher';
 
@@ -335,7 +336,9 @@ export function TenantPortal({ tenant, onLogout }: TenantPortalProps) {
                                     </div>
                                     <div style={{ display: 'flex', gap: 'clamp(10px, 2.5vw, 12px)', justifyContent: 'center', flexWrap: 'wrap' }}>
                                         <button className="btn-primary" onClick={() => openPayment('card')} disabled={!paymentAmount || parseFloat(paymentAmount) <= 0 || parseFloat(paymentAmount) > tenant.balance} style={{ padding: 'clamp(12px, 3vw, 15px) clamp(20px, 4vw, 30px)', fontSize: 'clamp(0.85rem, 2.5vw, 1rem)', flex: '1 1 auto', minWidth: 'clamp(120px, 25vw, 140px)' }}>{t('balance.payWithCard')}</button>
-                                        <button className="btn-primary" style={{ background: '#FFCC00', color: 'black', padding: 'clamp(12px, 3vw, 15px) clamp(20px, 4vw, 30px)', fontSize: 'clamp(0.85rem, 2.5vw, 1rem)', flex: '1 1 auto', minWidth: 'clamp(120px, 25vw, 140px)' }} disabled={!paymentAmount || parseFloat(paymentAmount) <= 0 || parseFloat(paymentAmount) > tenant.balance} onClick={() => openPayment('mobile')}>{t('balance.mobileMoney')}</button>
+                                        {MOBILE_MONEY_ENABLED && (
+                                            <button className="btn-primary" style={{ background: '#FFCC00', color: 'black', padding: 'clamp(12px, 3vw, 15px) clamp(20px, 4vw, 30px)', fontSize: 'clamp(0.85rem, 2.5vw, 1rem)', flex: '1 1 auto', minWidth: 'clamp(120px, 25vw, 140px)' }} disabled={!paymentAmount || parseFloat(paymentAmount) <= 0 || parseFloat(paymentAmount) > tenant.balance} onClick={() => openPayment('mobile')}>{t('balance.mobileMoney')}</button>
+                                        )}
                                     </div>
                                 </div>
                             </div>

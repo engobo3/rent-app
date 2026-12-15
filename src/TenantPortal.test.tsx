@@ -37,6 +37,9 @@ vi.mock('react-hot-toast', () => ({
 
 // Mock child components
 vi.mock('./PaymentModal', () => ({ PaymentModal: () => <div>PaymentModal Component</div> }));
+// Mobile money is off in production until a FedaPay key exists; these tests
+// cover the enabled behaviour.
+vi.mock('./paymentConfig', () => ({ MOBILE_MONEY_ENABLED: true }));
 vi.mock('./MobileMoneyModal', () => ({ MobileMoneyModal: () => <div>MobileMoneyModal Component</div> }));
 vi.mock('./SignaturePad', () => ({
     SignaturePad: ({ onSign, onCancel }: { onSign: (data: string) => void; onCancel: () => void }) => (

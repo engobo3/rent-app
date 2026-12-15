@@ -1,10 +1,11 @@
-import { onCall, HttpsError, type CallableRequest } from "firebase-functions/v2/https";
+import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { onSchedule } from "firebase-functions/v2/scheduler";
 import * as admin from "firebase-admin";
 import Stripe from "stripe";
 import OpenAI from "openai";
 import * as nodemailer from "nodemailer";
 import { defineSecret } from "firebase-functions/params";
+import { authorizeForTenant, recordVerifiedPayment } from "./shared";
 
 admin.initializeApp();
 
@@ -13,7 +14,6 @@ const stripeKey = defineSecret("STRIPE_SECRET_KEY");
 const openaiKey = defineSecret("OPENAI_API_KEY");
 const emailUser = defineSecret("EMAIL_USER");
 const emailPass = defineSecret("EMAIL_PASS");
-const fedapayKey = defineSecret("FEDAPAY_SECRET_KEY");
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -25,43 +25,6 @@ function escapeHtml(str: unknown): string {
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;")
         .replace(/'/g, "&#39;");
-}
-
-/**
- * Authorize the caller against a tenant record. Returns the tenant doc data
- * on success; throws `permission-denied` otherwise.
- *
- * Allowed callers:
- *   - the tenant themselves (auth email matches tenant.email)
- *   - the tenant's landlord (auth uid matches tenant.ownerId)
- */
-async function authorizeForTenant(
-    request: CallableRequest<unknown>,
-    tenantId: string,
-): Promise<FirebaseFirestore.DocumentData> {
-    if (!request.auth) {
-        throw new HttpsError("unauthenticated", "Sign in required.");
-    }
-    if (typeof tenantId !== "string" || !tenantId) {
-        throw new HttpsError("invalid-argument", "tenantId is required.");
-    }
-    const tenantRef = admin.firestore().collection("tenants").doc(tenantId);
-    const tenantSnap = await tenantRef.get();
-    if (!tenantSnap.exists) {
-        throw new HttpsError("not-found", "Tenant not found.");
-    }
-    const tenant = tenantSnap.data() as FirebaseFirestore.DocumentData;
-    const callerUid = request.auth.uid;
-    // Auth emails are lowercased by Firebase; tenant emails typed by a
-    // landlord may not be. Compare case-insensitively.
-    const callerEmail = request.auth.token?.email?.trim().toLowerCase();
-    const tenantEmail = typeof tenant.email === "string" ? tenant.email.trim().toLowerCase() : "";
-    const isTenant = !!callerEmail && callerEmail === tenantEmail;
-    const isLandlord = callerUid === tenant.ownerId;
-    if (!isTenant && !isLandlord) {
-        throw new HttpsError("permission-denied", "Not authorized for this tenant.");
-    }
-    return tenant;
 }
 
 /**
@@ -146,56 +109,6 @@ export const createPaymentIntent = onCall({ secrets: [stripeKey] }, async (reque
 // ─── 1b. SERVER-SIDE PAYMENT RECORDING ─────────────────────────────────────
 
 /**
- * Credit a provider-verified payment to a tenant's ledger, exactly once.
- *
- * `processedPayments/{provider}_{ref}` is the idempotency record: it is
- * created in the same transaction as the balance update, so a retry, a
- * double click or a replayed id can never credit the same charge twice.
- */
-async function recordVerifiedPayment(args: {
-    tenantId: string;
-    amount: number;
-    method: string;
-    provider: "stripe" | "fedapay";
-    providerRef: string;
-    recordedBy: string;
-}): Promise<{ alreadyRecorded: boolean }> {
-    const db = admin.firestore();
-    const tenantRef = db.collection("tenants").doc(args.tenantId);
-    const ledgerRef = db.collection("processedPayments").doc(`${args.provider}_${args.providerRef}`);
-    return db.runTransaction(async (tx) => {
-        const ledgerSnap = await tx.get(ledgerRef);
-        if (ledgerSnap.exists) return { alreadyRecorded: true };
-        const tenantSnap = await tx.get(tenantRef);
-        if (!tenantSnap.exists) {
-            throw new HttpsError("not-found", "Tenant not found.");
-        }
-        const now = new Date();
-        tx.create(ledgerRef, {
-            tenantId: args.tenantId,
-            ownerId: tenantSnap.data()?.ownerId ?? null,
-            amount: args.amount,
-            provider: args.provider,
-            providerRef: args.providerRef,
-            recordedBy: args.recordedBy,
-            recordedAt: now.toISOString(),
-        });
-        tx.update(tenantRef, {
-            balance: admin.firestore.FieldValue.increment(-args.amount),
-            payments: admin.firestore.FieldValue.arrayUnion({
-                id: now.getTime(),
-                uid: `${args.provider}:${args.providerRef}`,
-                amount: args.amount,
-                date: now.toLocaleDateString("fr-FR", { timeZone: "Africa/Porto-Novo" }),
-                method: args.method,
-                verified: true,
-            }),
-        });
-        return { alreadyRecorded: false };
-    });
-}
-
-/**
  * Called by the client after Stripe reports a card payment as complete.
  * The client's word is not trusted: we fetch the PaymentIntent from Stripe
  * and only credit the amount Stripe says it actually received, for the
@@ -239,66 +152,13 @@ export const confirmCardPayment = onCall({ secrets: [stripeKey] }, async (reques
     return { amount, alreadyRecorded: result.alreadyRecorded };
 });
 
-/** FedaPay statuses that mean the customer's money was collected. */
-const FEDAPAY_PAID_STATUSES = new Set(["approved", "transferred"]);
-
-/**
- * Called by the client after the FedaPay checkout closes. We look the
- * transaction up with our secret key and only credit it if FedaPay says it
- * is approved AND it carries this tenant's id in `custom_metadata` (set by
- * the checkout widget), so another customer's transaction id can't be reused.
- */
-export const confirmMobileMoneyPayment = onCall({ secrets: [fedapayKey] }, async (request) => {
-    const data = request.data as { tenantId: unknown; transactionId: unknown };
-    if (typeof data.tenantId !== "string") {
-        throw new HttpsError("invalid-argument", "tenantId is required.");
-    }
-    const transactionId = String(data.transactionId ?? "");
-    if (!/^\d{1,20}$/.test(transactionId)) {
-        throw new HttpsError("invalid-argument", "transactionId is required.");
-    }
-    await authorizeForTenant(request, data.tenantId);
-
-    const key = fedapayKey.value();
-    // Test keys only work against the sandbox server and vice versa.
-    const base = key.startsWith("sk_live") ? "https://api.fedapay.com" : "https://sandbox-api.fedapay.com";
-    const resp = await fetch(`${base}/v1/transactions/${transactionId}`, {
-        headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
-    });
-    if (resp.status === 404) {
-        throw new HttpsError("not-found", "Transaction not found.");
-    }
-    if (!resp.ok) {
-        console.error("FedaPay lookup failed:", resp.status);
-        throw new HttpsError("unavailable", "Could not verify the payment with FedaPay.");
-    }
-    const body = (await resp.json()) as Record<string, unknown>;
-    // The API has returned the object both bare and wrapped; accept either.
-    const txn = (body["v1/transaction"] ?? body) as {
-        status?: unknown; amount?: unknown; custom_metadata?: Record<string, unknown> | null;
-    };
-
-    if (typeof txn.status !== "string" || !FEDAPAY_PAID_STATUSES.has(txn.status)) {
-        throw new HttpsError("failed-precondition", `Payment is not complete (status: ${String(txn.status)}).`);
-    }
-    if (String(txn.custom_metadata?.tenantId ?? "") !== data.tenantId) {
-        throw new HttpsError("permission-denied", "Payment does not belong to this tenant.");
-    }
-    const amount = Number(txn.amount);
-    if (!Number.isFinite(amount) || amount <= 0) {
-        throw new HttpsError("failed-precondition", "Payment has no amount.");
-    }
-
-    const result = await recordVerifiedPayment({
-        tenantId: data.tenantId,
-        amount,
-        method: "Mobile Money",
-        provider: "fedapay",
-        providerRef: transactionId,
-        recordedBy: request.auth?.uid ?? "unknown",
-    });
-    return { amount, alreadyRecorded: result.alreadyRecorded };
-});
+// Mobile money (FedaPay) verification lives in ./mobileMoney.ts. It is NOT
+// exported yet because it needs the FEDAPAY_SECRET_KEY secret, and deploying
+// a function whose secret doesn't exist fails the whole deploy. To enable:
+//   1. firebase functions:secrets:set FEDAPAY_SECRET_KEY
+//   2. uncomment the export below
+//   3. set MOBILE_MONEY_ENABLED = true in src/paymentConfig.ts
+// export { confirmMobileMoneyPayment } from "./mobileMoney";
 
 // ─── 2. AI LISTING GENERATOR ───────────────────────────────────────────────
 

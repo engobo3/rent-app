@@ -9,6 +9,7 @@ import toast, { Toaster } from 'react-hot-toast';
 import { jsPDF } from "jspdf";
 import { PaymentModal } from './PaymentModal';
 import { MobileMoneyModal } from './MobileMoneyModal';
+import { MOBILE_MONEY_ENABLED } from './paymentConfig';
 import { useTranslation } from 'react-i18next';
 import { LanguageSwitcher } from './LanguageSwitcher';
 import { collection, addDoc, updateDoc, deleteDoc, doc, onSnapshot, query, where, writeBatch, arrayUnion, arrayRemove, getDocs, increment } from 'firebase/firestore';
@@ -1188,7 +1189,9 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
                                                     <div className="action-grid">
                                                         <button onClick={() => handlePayment(tenant.id)} className="btn-secondary" style={{ flex: 1, fontSize: 'clamp(0.8rem, 2vw, 0.9rem)', padding: 'clamp(10px, 2.5vw, 12px)' }}>{t('tenants.cash')}</button>
                                                         <button onClick={() => openOnlinePayment('card')} className="btn-primary" style={{ flex: 1, background: '#6772e5', fontSize: 'clamp(0.8rem, 2vw, 0.9rem)', padding: 'clamp(10px, 2.5vw, 12px)' }}>{t('tenants.card')}</button>
-                                                        <button onClick={() => openOnlinePayment('mobile')} className="btn-primary" style={{ flex: 1, background: '#FFCC00', color: '#000', fontSize: 'clamp(0.8rem, 2vw, 0.9rem)', padding: 'clamp(10px, 2.5vw, 12px)' }}>{t('tenants.mobile')}</button>
+                                                        {MOBILE_MONEY_ENABLED && (
+                                                            <button onClick={() => openOnlinePayment('mobile')} className="btn-primary" style={{ flex: 1, background: '#FFCC00', color: '#000', fontSize: 'clamp(0.8rem, 2vw, 0.9rem)', padding: 'clamp(10px, 2.5vw, 12px)' }}>{t('tenants.mobile')}</button>
+                                                        )}
                                                     </div>
 
                                                     <div className="action-row" style={{ marginTop: '5px', width: '100%', gap: 'clamp(6px, 2vw, 8px)' }}>

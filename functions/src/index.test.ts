@@ -1,4 +1,5 @@
-import { createPaymentIntent, scheduledMonthlyBilling, generateListingDescription, emailReceipt, billingMonthFor, confirmCardPayment, confirmMobileMoneyPayment } from './index';
+import { createPaymentIntent, scheduledMonthlyBilling, generateListingDescription, emailReceipt, billingMonthFor, confirmCardPayment } from './index';
+import { confirmMobileMoneyPayment } from './mobileMoney';
 import Stripe from 'stripe';
 
 // ─── Firestore mock surface ───────────────────────────────────────────────

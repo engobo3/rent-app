@@ -80,7 +80,7 @@ All rules in `firestore.rules`. Helper functions: `isAuthenticated()`, `isAdmin(
 |---|---|---|---|
 | `createPaymentIntent` | `onCall` | `STRIPE_SECRET_KEY` | Creates Stripe PaymentIntent in **XOF (zero-decimal)** |
 | `confirmCardPayment` | `onCall` | `STRIPE_SECRET_KEY` | Verifies a PaymentIntent with Stripe, then credits the tenant (idempotent via `processedPayments`) |
-| `confirmMobileMoneyPayment` | `onCall` | `FEDAPAY_SECRET_KEY` | Verifies a FedaPay transaction, then credits the tenant |
+| `confirmMobileMoneyPayment` | `onCall` | `FEDAPAY_SECRET_KEY` | Verifies a FedaPay transaction, then credits the tenant. **Not deployed yet** — see `functions/src/index.ts` and `src/paymentConfig.ts` |
 | `generateListingDescription` | `onCall` | `OPENAI_API_KEY` | GPT-3.5-turbo writes French listing copy (with fallback if AI fails) |
 | `emailReceipt` | `onCall` | `EMAIL_USER`, `EMAIL_PASS` | Sends HTML payment receipt via Gmail SMTP |
 | `scheduledMonthlyBilling` | `onSchedule` (`0 0 1 * *`, Africa/Porto-Novo) | — | Adds `monthlyRent` to long-term tenant balances on the 1st; double-billing protection via `billingHistory` lookup |
