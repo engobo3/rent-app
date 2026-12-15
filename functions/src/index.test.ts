@@ -1,4 +1,4 @@
-import { createPaymentIntent, scheduledMonthlyBilling, generateListingDescription, emailReceipt } from './index';
+import { createPaymentIntent, scheduledMonthlyBilling, generateListingDescription, emailReceipt, billingMonthFor } from './index';
 import Stripe from 'stripe';
 
 // ─── Firestore mock surface ───────────────────────────────────────────────
@@ -14,6 +14,7 @@ import Stripe from 'stripe';
 const mockBatch = {
   update: jest.fn(),
   set: jest.fn(),
+  create: jest.fn(),
   commit: jest.fn().mockResolvedValue(undefined),
 };
 
@@ -352,8 +353,11 @@ describe('Cloud Functions', () => {
       );
       expect(mockBatch.commit).toHaveBeenCalled();
 
-      // History doc written for landlord-1 with the per-tenant snapshot.
-      expect(mockAdd).toHaveBeenCalledWith(expect.objectContaining({
+      // History doc is created atomically in the same batch, under a
+      // deterministic `{ownerId}_{YYYY-MM}` id.
+      expect(mockFirestore.doc).toHaveBeenCalledWith(expect.stringMatching(/^landlord-1_\d{4}-\d{2}$/));
+      expect(mockAdd).not.toHaveBeenCalled();
+      expect(mockBatch.create).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
         ownerId: 'landlord-1',
         tenantsCharged: 1,
         totalRentAdded: 50000,
@@ -373,7 +377,7 @@ describe('Cloud Functions', () => {
       await (scheduledMonthlyBilling as unknown as () => Promise<void>)();
 
       expect(mockBatch.update).not.toHaveBeenCalled();
-      expect(mockAdd).not.toHaveBeenCalled();
+      expect(mockBatch.create).not.toHaveBeenCalled();
     });
 
     it('skips tenants with zero or missing monthlyRent', async () => {
@@ -400,9 +404,31 @@ describe('Cloud Functions', () => {
 
       await (scheduledMonthlyBilling as unknown as () => Promise<void>)();
 
-      expect(mockAdd).toHaveBeenCalledTimes(2);
-      const ownerIds = mockAdd.mock.calls.map((c: unknown[]) => (c[0] as Record<string, unknown>).ownerId);
+      expect(mockBatch.create).toHaveBeenCalledTimes(2);
+      const ownerIds = mockBatch.create.mock.calls.map((c: unknown[]) => (c[1] as Record<string, unknown>).ownerId);
       expect(new Set(ownerIds)).toEqual(new Set(['landlord-A', 'landlord-B']));
+    });
+
+    it('keeps billing other landlords when one landlord fails', async () => {
+      stubBillingRun([
+        { id: 't1', data: { ownerId: 'landlord-A', monthlyRent: 50000 } },
+        { id: 't2', data: { ownerId: 'landlord-B', monthlyRent: 30000 } },
+      ]);
+      mockBatch.commit.mockRejectedValueOnce(new Error('ALREADY_EXISTS'));
+      const errSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+      await expect((scheduledMonthlyBilling as unknown as () => Promise<void>)()).resolves.toBeUndefined();
+
+      expect(mockBatch.commit).toHaveBeenCalledTimes(2);
+      expect(errSpy).toHaveBeenCalled();
+      errSpy.mockRestore();
+    });
+
+    it('labels the run with the month in Benin time, not UTC', () => {
+      // The job fires at 00:00 Africa/Porto-Novo = 23:00 UTC the day before.
+      expect(billingMonthFor(new Date('2026-12-31T23:00:00Z'))).toBe('2027-01');
+      expect(billingMonthFor(new Date('2026-02-28T23:00:00Z'))).toBe('2026-03');
+      expect(billingMonthFor(new Date('2026-06-15T12:00:00Z'))).toBe('2026-06');
     });
   });
 });

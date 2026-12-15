@@ -28,7 +28,9 @@ const App = () => {
   // We always read translations from a ref so toast handlers attached once
   // on mount don't capture a stale `t` after the language changes.
   const i18nRef = useRef(i18n);
-  i18nRef.current = i18n;
+  useEffect(() => {
+    i18nRef.current = i18n;
+  }, [i18n]);
 
   useEffect(() => {
     // Track the per-auth-session tenant listener so we can detach it on the

@@ -68,7 +68,7 @@ Public pages: `/`, `/listings`, `/apply`, `/login`.
 | `applications` | `ownerId` | **Public create**, owner read | From `/apply` page (no auth needed to submit) |
 | `expenses` | `ownerId` | Owner / admin | Landlord cost tracking |
 | `repairs` | `ownerId` + `tenantId` | Tenant / owner / admin | Maintenance requests |
-| `billingHistory` | `ownerId` | Owner / admin | Auto-billing audit log; admin-only update/delete |
+| `billingHistory` | `ownerId` | Owner / admin | Billing audit log, doc id `{ownerId}_{YYYY-MM}`; admin-only update, owner may delete (undo billing) |
 
 All rules in `firestore.rules`. Helper functions: `isAuthenticated()`, `isAdmin()`, `isLandlord()`, `isOwner(ownerId)`.
 

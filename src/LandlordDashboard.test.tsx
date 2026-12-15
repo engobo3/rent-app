@@ -3,6 +3,7 @@ import { vi } from 'vitest';
 import { LandlordDashboard } from './LandlordDashboard';
 import * as firestore from 'firebase/firestore';
 import type { User } from 'firebase/auth';
+import toast from 'react-hot-toast';
 
 // Mock firebase
 vi.mock('./firebase', () => ({
@@ -378,5 +379,49 @@ describe('LandlordDashboard', () => {
 
         // Landlord view is read-only — shows "My Properties" title
         expect(screen.getByText('My Properties')).toBeInTheDocument();
+    });
+
+    // ─── Regression tests (Dec 2026 bug-fix pass) ──────────────────────────
+
+    it('does not render the repairs UI under the Properties or Reports tabs', () => {
+        render(<LandlordDashboard user={mockUser} onLogout={mockOnLogout} />);
+
+        fireEvent.click(screen.getAllByText(/^Properties/i)[0]);
+        expect(screen.queryByText('+ Log Repair Request')).not.toBeInTheDocument();
+
+        fireEvent.click(screen.getAllByText(/^Reports/i)[0]);
+        expect(screen.queryByText('+ Log Repair Request')).not.toBeInTheDocument();
+
+        fireEvent.click(screen.getAllByText(/^Repairs/i)[0]);
+        expect(screen.getByText('+ Log Repair Request')).toBeInTheDocument();
+    });
+
+    it('saves expenses with a numeric timestamp and property scope', async () => {
+        (firestore.addDoc as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 'exp-new' });
+        render(<LandlordDashboard user={mockUser} onLogout={mockOnLogout} />);
+
+        fireEvent.click(screen.getAllByText(/^Expenses/i)[0]);
+        fireEvent.click(screen.getByText('+ Add Expense'));
+        fireEvent.change(screen.getByPlaceholderText('Amount (CFA)'), { target: { value: '15000' } });
+        fireEvent.change(screen.getByPlaceholderText('Description (e.g. Repairs)'), { target: { value: 'Plumber' } });
+        fireEvent.click(screen.getByText('Save Expense'));
+
+        await waitFor(() => expect(firestore.addDoc).toHaveBeenCalled());
+        const saved = (firestore.addDoc as ReturnType<typeof vi.fn>).mock.calls[0][1];
+        expect(saved).toMatchObject({ ownerId: 'landlord123', amount: 15000, propertyId: null });
+        expect(typeof saved.createdAt).toBe('number');
+    });
+
+    it('rejects a zero or negative expense amount', async () => {
+        render(<LandlordDashboard user={mockUser} onLogout={mockOnLogout} />);
+
+        fireEvent.click(screen.getAllByText(/^Expenses/i)[0]);
+        fireEvent.click(screen.getByText('+ Add Expense'));
+        fireEvent.change(screen.getByPlaceholderText('Amount (CFA)'), { target: { value: '-500' } });
+        fireEvent.change(screen.getByPlaceholderText('Description (e.g. Repairs)'), { target: { value: 'Oops' } });
+        fireEvent.click(screen.getByText('Save Expense'));
+
+        await waitFor(() => expect(toast.error).toHaveBeenCalled());
+        expect(firestore.addDoc).not.toHaveBeenCalled();
     });
 });

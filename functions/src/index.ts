@@ -51,8 +51,11 @@ async function authorizeForTenant(
     }
     const tenant = tenantSnap.data() as FirebaseFirestore.DocumentData;
     const callerUid = request.auth.uid;
-    const callerEmail = request.auth.token?.email;
-    const isTenant = !!callerEmail && callerEmail === tenant.email;
+    // Auth emails are lowercased by Firebase; tenant emails typed by a
+    // landlord may not be. Compare case-insensitively.
+    const callerEmail = request.auth.token?.email?.trim().toLowerCase();
+    const tenantEmail = typeof tenant.email === "string" ? tenant.email.trim().toLowerCase() : "";
+    const isTenant = !!callerEmail && callerEmail === tenantEmail;
     const isLandlord = callerUid === tenant.ownerId;
     if (!isTenant && !isLandlord) {
         throw new HttpsError("permission-denied", "Not authorized for this tenant.");
@@ -204,7 +207,10 @@ export const emailReceipt = onCall({ secrets: [emailUser, emailPass] }, async (r
     }
 
     const tenant = await authorizeForTenant(request, data.tenantId);
-    const recipient = typeof tenant.email === "string" ? tenant.email : "";
+    // Cap outbound mail per caller so the Gmail account can't be used to
+    // spam a tenant (or burn the daily sending quota).
+    await enforceRateLimit(`email-receipt:${request.auth?.uid}`, 20, 60 * 60 * 1000);
+    const recipient = typeof tenant.email === "string" ? tenant.email.trim() : "";
     if (!recipient) {
         throw new HttpsError("failed-precondition", "Tenant has no email on file.");
     }
@@ -255,102 +261,129 @@ export const emailReceipt = onCall({ secrets: [emailUser, emailPass] }, async (r
 
 // ─── 4. SCHEDULED MONTHLY BILLING ──────────────────────────────────────────
 
+const BILLING_TIME_ZONE = "Africa/Porto-Novo";
+
+/**
+ * "YYYY-MM" for `date` as seen in Benin. Cloud Functions run in UTC, and the
+ * job fires at 00:00 Benin time = 23:00 UTC on the LAST day of the previous
+ * month — so `date.getMonth()` labelled every run with the wrong month.
+ */
+export function billingMonthFor(date: Date): string {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+        timeZone: BILLING_TIME_ZONE,
+        year: "numeric",
+        month: "2-digit",
+    }).formatToParts(date);
+    const year = parts.find((p) => p.type === "year")?.value;
+    const month = parts.find((p) => p.type === "month")?.value;
+    return `${year}-${month}`;
+}
+
 /**
  * Runs at midnight on the 1st of each month (Benin time). Charges each
  * long-term tenant's `monthlyRent` against their balance and records ONE
  * `billingHistory` doc PER LANDLORD, scoped with `ownerId` and the per-tenant
  * snapshots so `handleUndoBilling` can reverse exactly the deltas applied.
  *
- * Firestore batches are capped at 500 writes — tenants are chunked
- * accordingly so any single landlord with >500 tenants still bills cleanly.
+ * The history doc has a deterministic id (`{ownerId}_{YYYY-MM}`, shared with
+ * the dashboard's manual "start month") and is `create()`d in the same batch
+ * as the first chunk of charges, so a landlord can never be billed twice for
+ * one month — not by a scheduler retry, nor by a race with the manual button.
  */
 export const scheduledMonthlyBilling = onSchedule(
-    { schedule: "0 0 1 * *", timeZone: "Africa/Porto-Novo" },
+    { schedule: "0 0 1 * *", timeZone: BILLING_TIME_ZONE },
     async () => {
         const db = admin.firestore();
         const now = new Date();
-        const billingMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+        const billingMonth = billingMonthFor(now);
 
         // Pull all tenants once, then group by ownerId.
         const tenantsSnap = await db.collection("tenants").get();
         type TenantWithRef = {
             ref: FirebaseFirestore.DocumentReference;
-            ownerId: string;
             monthlyRent: number;
-            balance: number;
-            type: string | undefined;
         };
         const tenantsByOwner = new Map<string, TenantWithRef[]>();
         tenantsSnap.docs.forEach((docSnap) => {
             const t = docSnap.data();
             if (typeof t.ownerId !== "string" || !t.ownerId) return;
             if (t.type === "short-term") return;
-            const rent = typeof t.monthlyRent === "number" ? t.monthlyRent : 0;
+            const rent = typeof t.monthlyRent === "number" && Number.isFinite(t.monthlyRent)
+                ? t.monthlyRent : 0;
             if (rent <= 0) return;
             const list = tenantsByOwner.get(t.ownerId) ?? [];
-            list.push({
-                ref: docSnap.ref,
-                ownerId: t.ownerId,
-                monthlyRent: rent,
-                balance: typeof t.balance === "number" ? t.balance : 0,
-                type: t.type,
-            });
+            list.push({ ref: docSnap.ref, monthlyRent: rent });
             tenantsByOwner.set(t.ownerId, list);
         });
 
         let landlordsBilled = 0;
+        let landlordsFailed = 0;
         let totalChargedAcrossPlatform = 0;
 
         for (const [ownerId, ownerTenants] of tenantsByOwner.entries()) {
-            // Per-landlord double-billing protection.
-            const existing = await db.collection("billingHistory")
-                .where("billingMonth", "==", billingMonth)
-                .where("ownerId", "==", ownerId)
-                .limit(1)
-                .get();
-            if (!existing.empty) {
-                console.log(`[${ownerId}] ${billingMonth} already billed, skipping.`);
-                continue;
-            }
+            // One landlord's failure must not stop everyone after them
+            // from being billed.
+            try {
+                // Per-landlord double-billing protection (also catches
+                // manual runs recorded under legacy auto-generated ids).
+                const existing = await db.collection("billingHistory")
+                    .where("billingMonth", "==", billingMonth)
+                    .where("ownerId", "==", ownerId)
+                    .limit(1)
+                    .get();
+                if (!existing.empty) {
+                    console.log(`[${ownerId}] ${billingMonth} already billed, skipping.`);
+                    continue;
+                }
 
-            // Chunk batches at 500 writes (Firestore hard limit).
-            const CHUNK = 500;
-            let totalRentAdded = 0;
-            const tenantSnapshots: { tenantId: string; rentAdded: number }[] = [];
+                const totalRentAdded = ownerTenants.reduce((sum, tw) => sum + tw.monthlyRent, 0);
+                const tenantSnapshots = ownerTenants.map((tw) => ({
+                    tenantId: tw.ref.id,
+                    rentAdded: tw.monthlyRent,
+                }));
+                const historyRef = db.collection("billingHistory").doc(`${ownerId}_${billingMonth}`);
 
-            for (let i = 0; i < ownerTenants.length; i += CHUNK) {
-                const chunk = ownerTenants.slice(i, i + CHUNK);
-                const batch = db.batch();
-                chunk.forEach((tw) => {
-                    batch.update(tw.ref, {
-                        balance: admin.firestore.FieldValue.increment(tw.monthlyRent),
+                // Firestore batches cap at 500 writes; leave room for the
+                // history doc in the first one.
+                const CHUNK = 450;
+                for (let i = 0; i < ownerTenants.length; i += CHUNK) {
+                    const batch = db.batch();
+                    if (i === 0) {
+                        // create() fails if the doc exists → whole batch
+                        // (and therefore every charge in it) is rejected.
+                        batch.create(historyRef, {
+                            billingMonth,
+                            ownerId,
+                            date: now.toISOString(),
+                            tenantsCharged: ownerTenants.length,
+                            totalRentAdded,
+                            triggeredBy: "auto",
+                            tenantSnapshots,
+                        });
+                    }
+                    ownerTenants.slice(i, i + CHUNK).forEach((tw) => {
+                        batch.update(tw.ref, {
+                            balance: admin.firestore.FieldValue.increment(tw.monthlyRent),
+                        });
                     });
-                    totalRentAdded += tw.monthlyRent;
-                    tenantSnapshots.push({ tenantId: tw.ref.id, rentAdded: tw.monthlyRent });
-                });
-                await batch.commit();
+                    await batch.commit();
+                }
+
+                landlordsBilled++;
+                totalChargedAcrossPlatform += totalRentAdded;
+                console.log(
+                    `[${ownerId}] ${billingMonth}: ${ownerTenants.length} tenants, ${totalRentAdded} CFA.`,
+                );
+            } catch (e: unknown) {
+                landlordsFailed++;
+                console.error(`[${ownerId}] ${billingMonth} billing failed:`, e);
             }
-
-            await db.collection("billingHistory").add({
-                billingMonth,
-                ownerId,
-                date: now.toISOString(),
-                tenantsCharged: ownerTenants.length,
-                totalRentAdded,
-                triggeredBy: "auto",
-                tenantSnapshots,
-            });
-
-            landlordsBilled++;
-            totalChargedAcrossPlatform += totalRentAdded;
-            console.log(
-                `[${ownerId}] ${billingMonth}: ${ownerTenants.length} tenants, ${totalRentAdded} CFA.`,
-            );
         }
 
         console.log(
             `Monthly billing complete for ${billingMonth}: ` +
-            `${landlordsBilled} landlords, ${totalChargedAcrossPlatform} CFA total.`,
+            `${landlordsBilled} landlords billed, ${landlordsFailed} failed, ` +
+            `${totalChargedAcrossPlatform} CFA total.`,
         );
     },
 );

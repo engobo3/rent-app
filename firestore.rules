@@ -36,10 +36,57 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/tenants/$(tenantId)).data.email == request.auth.token.email;
     }
 
+    /**
+     * True if the caller's email matches the tenant doc `tenantId`. Only
+     * depends on `tenantId`, so a list query constrained with
+     * where('tenantId', '==', X) can be authorized.
+     */
+    function callerIsTenant(tenantId) {
+      return isAuthenticated()
+        && request.auth.token.email != null
+        && get(/databases/$(database)/documents/tenants/$(tenantId)).data.email == request.auth.token.email;
+    }
+
+    /**
+     * What a tenant may change on their own record:
+     *   - sign the lease (leaseSignature / leaseSignedAt), or
+     *   - record ONE new payment whose amount equals the balance reduction.
+     *   - cancel ONE payment (the portal's "Cancel" button), which can only
+     *     put the balance back up.
+     * Everything else (rent, email, owner, deleting payments, arbitrary
+     * balance edits) is landlord/admin only.
+     */
+    function tenantSelfUpdateAllowed() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      let oldPayments = resource.data.get('payments', []);
+      let newPayments = request.resource.data.get('payments', []);
+      return changed.hasOnly(['balance', 'payments', 'leaseSignature', 'leaseSignedAt'])
+        && (
+          !changed.hasAny(['balance', 'payments'])
+          || (
+            changed.hasAll(['balance', 'payments'])
+            && newPayments.size() == oldPayments.size() + 1
+            && newPayments[newPayments.size() - 1].amount is number
+            && newPayments[newPayments.size() - 1].amount > 0
+            && request.resource.data.balance == resource.data.balance - newPayments[newPayments.size() - 1].amount
+          )
+          || (
+            changed.hasAll(['balance', 'payments'])
+            && newPayments.size() == oldPayments.size() - 1
+            && request.resource.data.balance > resource.data.balance
+          )
+        );
+    }
+
     // ─── User Profiles ─────────────────────────────────────────────────
     match /users/{userId} {
       allow read: if isAuthenticated() && (request.auth.uid == userId || isAdmin());
-      allow create: if isAuthenticated() && request.auth.uid == userId;
+      // Self-registration is always least-privileged. Previously a client
+      // could create its own profile with role 'admin' or 'landlord'.
+      allow create: if isAuthenticated() && (
+        (request.auth.uid == userId && request.resource.data.role == 'tenant') ||
+        isAdmin()
+      );
       allow update: if isAuthenticated() && (
         (request.auth.uid == userId && request.resource.data.role == resource.data.role) ||
         isAdmin()
@@ -71,7 +118,7 @@ service cloud.firestore {
       allow create: if isAuthenticated() && (request.resource.data.ownerId == request.auth.uid || isAdmin());
       allow update: if isAuthenticated() && (
         isOwner(resource.data.ownerId) ||
-        resource.data.email == request.auth.token.email ||
+        (resource.data.email == request.auth.token.email && tenantSelfUpdateAllowed()) ||
         isAdmin()
       );
       allow delete: if isAuthenticated() && (isOwner(resource.data.ownerId) || isAdmin());
@@ -125,9 +172,12 @@ service cloud.firestore {
     // an authenticated tenant whose email matches a tenant doc owned by the
     // referenced ownerId. Stops any signed-in user from spamming repairs.
     match /repairs/{repairId} {
+      // NOTE: `tenantId` is the tenant DOC id, not an auth uid — the old
+      // `tenantId == request.auth.uid` check never matched, so tenants
+      // could not see or cancel their own requests.
       allow read: if isAuthenticated() && (
-        resource.data.tenantId == request.auth.uid ||
         isOwner(resource.data.ownerId) ||
+        callerIsTenant(resource.data.tenantId) ||
         isAdmin()
       );
       allow create: if isAuthenticated()
@@ -140,12 +190,13 @@ service cloud.firestore {
           || callerOwnsTenantDoc(request.resource.data.tenantId, request.resource.data.ownerId)
           || isAdmin()
         );
-      allow update: if isAuthenticated() && (
+      allow update: if isAuthenticated() && (isOwner(resource.data.ownerId) || isAdmin());
+      // Tenants may withdraw their own request while it is still open.
+      allow delete: if isAuthenticated() && (
         isOwner(resource.data.ownerId) ||
-        resource.data.tenantId == request.auth.uid ||
+        (resource.data.status == 'Open' && callerIsTenant(resource.data.tenantId)) ||
         isAdmin()
       );
-      allow delete: if isAuthenticated() && (isOwner(resource.data.ownerId) || isAdmin());
     }
 
     // ─── Billing History ────────────────────────────────────────────
@@ -153,7 +204,10 @@ service cloud.firestore {
     match /billingHistory/{billingId} {
       allow read: if isAuthenticated() && (isOwner(resource.data.ownerId) || isAdmin());
       allow create: if isAuthenticated() && (request.resource.data.ownerId == request.auth.uid || isAdmin());
-      allow update, delete: if isAdmin();
+      // Entries are immutable for landlords, but they may delete their own
+      // entry — that is how "Undo billing" in the reports tab works.
+      allow update: if isAdmin();
+      allow delete: if isAuthenticated() && (isOwner(resource.data.ownerId) || isAdmin());
     }
 
     // ─── Rate-limit counters (internal use by Cloud Functions only) ───

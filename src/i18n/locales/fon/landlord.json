@@ -182,7 +182,8 @@
     "confirm": "Bɛ́ sun yɔyɔ̌ ? Éyɛ na zé xwéxo dó akwɛ BǏ jí.",
     "success": "Sun yɔyɔ̌ bɛ́ ! Xwéxo zé.",
     "failed": "Sun yɔyɔ̌ gblé : {{message}}",
-    "alreadyBilled": "Xwéxo ko zé sun élɔ mɛ."
+    "alreadyBilled": "Xwéxo ko zé sun élɔ mɛ.",
+    "noTenants": "Aucun locataire longue durée à facturer."
   },
   "receipt": {
     "title": "REÇU XWÉXO",
@@ -233,6 +234,7 @@
     "undoFailed": "Xwéxo zízé ɖè kpò gblé : {{message}}"
   },
   "whatsapp": {
-    "reminder": "Kú dó {{name}}, xwéxo towe {{amount}} CFA kpo ɖò te. Sú kpò ɖè."
+    "reminder": "Kú dó {{name}}, xwéxo towe {{amount}} CFA kpo ɖò te. Sú kpò ɖè.",
+    "noPhone": "Ce locataire n'a pas de numéro de téléphone enregistré."
   }
 }

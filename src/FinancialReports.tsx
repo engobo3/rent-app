@@ -1,6 +1,7 @@
 import { useState, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { Tenant, Payment, Expense, BillingHistoryEntry } from './types';
+import { recordTime } from './dateUtils';
 
 interface FinancialReportsProps {
     tenants: Tenant[];
@@ -44,17 +45,17 @@ export function FinancialReports({ tenants, expenses, billingHistory, onUndoBill
     }, [tenants, fromDate, toDate]);
 
     const filteredExpenses = useMemo(() => {
-        return expenses.filter(exp => {
-            const expDate = new Date(exp.date);
-            // Exclude entries whose `date` doesn't parse — previously these
-            // were included in EVERY period, double-counting against totals.
-            if (isNaN(expDate.getTime())) return false;
-            return expDate >= fromDate && expDate <= toDate;
-        }).sort((a, b) => {
-            const ta = new Date(a.date).getTime();
-            const tb = new Date(b.date).getTime();
-            return (isNaN(tb) ? 0 : tb) - (isNaN(ta) ? 0 : ta);
-        });
+        // `recordTime` prefers the numeric `createdAt` and otherwise parses
+        // the legacy locale string correctly (day-first locales included) —
+        // `new Date("25/12/2026")` is Invalid and dropped French-locale
+        // expenses from every report.
+        return expenses
+            .map(exp => ({ exp, time: recordTime(exp, exp.date) }))
+            // Exclude entries with no usable date rather than counting them
+            // in every period.
+            .filter(({ time }) => time > 0 && time >= fromDate.getTime() && time <= toDate.getTime())
+            .sort((a, b) => b.time - a.time)
+            .map(({ exp }) => exp);
     }, [expenses, fromDate, toDate]);
 
     const periodRevenue = useMemo(() => filteredPayments.reduce((sum, p) => sum + p.amount, 0), [filteredPayments]);
@@ -188,7 +189,7 @@ export function FinancialReports({ tenants, expenses, billingHistory, onUndoBill
                             </thead>
                             <tbody>
                                 {filteredPayments.map(p => (
-                                    <tr key={`${p.id}-${p.tenantName}`} style={{ borderBottom: '1px solid #eee' }}>
+                                    <tr key={`${p.uid ?? p.id}-${p.tenantName}`} style={{ borderBottom: '1px solid #eee' }}>
                                         <td style={{ padding: '10px 8px' }}>{new Date(p.id).toLocaleDateString()}</td>
                                         <td style={{ padding: '10px 8px' }}>{p.tenantName}</td>
                                         <td style={{ padding: '10px 8px' }}>{p.unit}</td>

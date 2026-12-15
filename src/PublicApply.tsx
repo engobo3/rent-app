@@ -79,7 +79,7 @@ export function PublicApply() {
                 propertyId,
                 listingId: listingId || '',
                 name: trimmedName,
-                email: trimmedEmail,
+                email: trimmedEmail.toLowerCase(),
                 phone: trimmedPhone,
                 income: incomeNum,
                 desiredUnit: trimmedUnit,
@@ -99,7 +99,9 @@ export function PublicApply() {
         }
     };
 
-    if (!ownerId || !propertyId) {
+    // `propertyId` is optional — listings created without a property
+    // selected have none, and applicants must still be able to apply.
+    if (!ownerId) {
         return (
             <div style={{ maxWidth: '700px', margin: '0 auto 60px', padding: 'clamp(20px, 5vw, 40px)', background: 'white', border: '1px solid #eee', textAlign: 'center' }}>
                 <h1 style={{ textTransform: 'uppercase', letterSpacing: '2px', fontSize: 'clamp(1.5rem, 4vw, 1.8rem)', color: 'var(--secondary-color)', marginBottom: '20px' }}>

@@ -76,7 +76,7 @@ export function Listings({ limit }: ListingsProps) {
                                 {t('listings.unit', { unit: listing.unit })}
                             </span>
                             <Link
-                                to={`/apply?unit=${listing.unit}&listingId=${listing.id}&ownerId=${listing.ownerId}&propertyId=${listing.propertyId || ''}`}
+                                to={`/apply?unit=${encodeURIComponent(listing.unit)}&listingId=${encodeURIComponent(listing.id)}&ownerId=${encodeURIComponent(listing.ownerId)}&propertyId=${encodeURIComponent(listing.propertyId || '')}`}
                                 className="btn btn-primary btn-sm"
                             >
                                 {t('common:nav.applyNow')}

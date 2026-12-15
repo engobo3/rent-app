@@ -182,7 +182,8 @@
     "confirm": "Start new month? This adds rent to ALL balances.",
     "success": "New month started! Rent added.",
     "failed": "Failed to start month: {{message}}",
-    "alreadyBilled": "Rent has already been added this month."
+    "alreadyBilled": "Rent has already been added this month.",
+    "noTenants": "No long-term tenants to bill."
   },
   "receipt": {
     "title": "RENT RECEIPT",
@@ -233,6 +234,7 @@
     "undoFailed": "Failed to undo billing: {{message}}"
   },
   "whatsapp": {
-    "reminder": "Hello {{name}}, this is a friendly reminder that your rent of {{amount}} CFA is due. Please pay at your earliest convenience."
+    "reminder": "Hello {{name}}, this is a friendly reminder that your rent of {{amount}} CFA is due. Please pay at your earliest convenience.",
+    "noPhone": "This tenant has no phone number on file."
   }
 }

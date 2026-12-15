@@ -55,7 +55,10 @@ export interface Expense {
     amount: number;
     description: string;
     category: 'Maintenance' | 'Utilities' | 'Taxes' | 'Other';
+    /** Display string (locale-formatted). Do not parse — use `createdAt`. */
     date: string;
+    /** Epoch ms. Optional for records created before Dec 2026. */
+    createdAt?: number;
 }
 
 export interface RepairRequest {
@@ -68,7 +71,10 @@ export interface RepairRequest {
     issue: string;
     priority: 'Low' | 'Medium' | 'High';
     status: 'Open' | 'Resolved';
+    /** Display string (locale-formatted). Do not parse — use `createdAt`. */
     dateReported: string;
+    /** Epoch ms. Optional for records created before Dec 2026. */
+    createdAt?: number;
 }
 
 export interface Listing {

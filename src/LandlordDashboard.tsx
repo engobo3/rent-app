@@ -30,6 +30,7 @@ function buildPayment(amount: number, method: string): Payment {
 }
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, PieChart, Pie, Cell, ResponsiveContainer } from 'recharts';
 import { FinancialReports } from './FinancialReports';
+import { normalizeEmail } from './dateUtils';
 
 interface LandlordDashboardProps {
     user: User;
@@ -126,6 +127,9 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
         const unsubTenants = onSnapshot(qTenants, (snapshot) => {
             const tenantList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Tenant));
             setTenants(tenantList);
+            // Keep the open details pane in sync with live data (new payments,
+            // balance changes, lease signature) instead of a stale snapshot.
+            setViewingTenant(prev => prev ? (tenantList.find(tn => tn.id === prev.id) ?? null) : prev);
         });
 
         // Fetch Applications
@@ -188,7 +192,10 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
     const filteredApps = useMemo(() => selectedPropertyId === 'all' ? applications : applications.filter(a => a.propertyId === selectedPropertyId), [applications, selectedPropertyId]);
     const filteredListings = useMemo(() => selectedPropertyId === 'all' ? listings : listings.filter(l => l.propertyId === selectedPropertyId), [listings, selectedPropertyId]);
     const filteredExpenses = useMemo(() => selectedPropertyId === 'all' ? expenses : expenses.filter(e => e.propertyId === selectedPropertyId), [expenses, selectedPropertyId]);
-    const filteredRepairs = useMemo(() => selectedPropertyId === 'all' ? repairs : repairs.filter(r => r.propertyId === selectedPropertyId), [repairs, selectedPropertyId]);
+    // Older repair docs have no propertyId — fall back to the tenant's property.
+    const filteredRepairs = useMemo(() => selectedPropertyId === 'all' ? repairs : repairs.filter(r =>
+        (r.propertyId ?? tenants.find(tn => tn.id === r.tenantId)?.propertyId) === selectedPropertyId
+    ), [repairs, tenants, selectedPropertyId]);
 
     // Calculate Dashboard Metrics based on FILTERED data
     const totalRentRoll = filteredTenants.reduce((acc, t) => acc + t.monthlyRent, 0);
@@ -230,37 +237,43 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
 
             const longTermTenants = tenants.filter(t => t.type !== 'short-term' && t.monthlyRent > 0);
 
-            // Chunk the writes at 500 (Firestore batch hard limit) — a landlord
-            // with hundreds of tenants would otherwise fail the whole run.
-            const CHUNK = 500;
-            let totalRentAdded = 0;
-            const tenantSnapshots: { tenantId: string; rentAdded: number }[] = [];
+            if (longTermTenants.length === 0) {
+                toast.error(t('monthStart.noTenants'));
+                return;
+            }
 
+            const totalRentAdded = longTermTenants.reduce((sum, tn) => sum + tn.monthlyRent, 0);
+            const tenantSnapshots = longTermTenants.map(tn => ({ tenantId: tn.id, rentAdded: tn.monthlyRent }));
+
+            // The history doc uses a deterministic id (shared with the
+            // scheduled job) and is written in the SAME batch as the first
+            // chunk of charges. If this month was already billed — by another
+            // tab or the scheduler — the write is rejected and nothing is
+            // charged, so a retry after a partial failure can't double-bill.
+            const historyRef = doc(db, "billingHistory", `${user.uid}_${billingMonth}`);
+            const CHUNK = 450;
             for (let i = 0; i < longTermTenants.length; i += CHUNK) {
                 const slice = longTermTenants.slice(i, i + CHUNK);
                 const batch = writeBatch(db);
+                if (i === 0) {
+                    batch.set(historyRef, {
+                        billingMonth,
+                        ownerId: user.uid,
+                        date: now.toISOString(),
+                        tenantsCharged: longTermTenants.length,
+                        totalRentAdded,
+                        triggeredBy: 'manual',
+                        tenantSnapshots,
+                    });
+                }
                 slice.forEach((tenant) => {
                     // `increment()` so a concurrent payment doesn't get clobbered.
                     batch.update(doc(db, "tenants", tenant.id), {
                         balance: increment(tenant.monthlyRent),
                     });
-                    totalRentAdded += tenant.monthlyRent;
-                    tenantSnapshots.push({ tenantId: tenant.id, rentAdded: tenant.monthlyRent });
                 });
                 await batch.commit();
             }
-
-            // Record billing in history — include per-tenant snapshots so
-            // handleUndoBilling can reverse exactly the deltas we applied.
-            await addDoc(collection(db, "billingHistory"), {
-                billingMonth,
-                ownerId: user.uid,
-                date: now.toISOString(),
-                tenantsCharged: longTermTenants.length,
-                totalRentAdded,
-                triggeredBy: 'manual',
-                tenantSnapshots,
-            });
 
             toast.success(t('monthStart.success'));
         } catch (error) {
@@ -283,16 +296,24 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
         e.preventDefault();
         setIsAddingTenant(true);
         try {
-            const rentVal = parseFloat(newRent) || 0;
-            const dailyVal = parseFloat(newDailyRate) || 0;
+            // Only the field for the chosen rental type is visible — ignore
+            // any stale value left in the hidden one.
+            const rentVal = newType === 'long-term' ? (parseFloat(newRent) || 0) : 0;
+            const dailyVal = newType === 'short-term' ? (parseFloat(newDailyRate) || 0) : 0;
+            if ((newType === 'long-term' ? rentVal : dailyVal) <= 0) {
+                toast.error(t('common:errors.validAmount'));
+                return;
+            }
 
             await addDoc(collection(db, "tenants"), {
                 ownerId: user.uid,
                 propertyId: selectedPropertyId !== 'all' ? selectedPropertyId : null,
-                name: newName,
-                email: newEmail,
-                unit: newUnit,
-                phone: newPhone,
+                name: newName.trim(),
+                // Tenant login matches on the auth token's email, which
+                // Firebase lowercases — store it the same way.
+                email: normalizeEmail(newEmail),
+                unit: newUnit.trim(),
+                phone: newPhone.trim(),
                 monthlyRent: rentVal,
                 // New Fields
                 type: newType,
@@ -301,7 +322,7 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
                 balance: rentVal,
                 payments: []
             });
-            await updateListingAvailability(newUnit, false, selectedPropertyId !== 'all' ? selectedPropertyId : null);
+            await updateListingAvailability(newUnit.trim(), false, selectedPropertyId !== 'all' ? selectedPropertyId : null);
             toast.success(t('tenants.added'));
             setIsFormOpen(false);
             setNewName(""); setNewEmail(""); setNewUnit(""); setNewPhone(""); setNewRent(""); setNewDailyRate("");
@@ -321,9 +342,13 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
         const tenant = tenants.find(t => t.id === bookingTenantId);
         if (!tenant || tenant.type !== 'short-term') return;
 
-        const nights = parseInt(bookNights);
+        const nights = parseInt(bookNights, 10);
         const rate = tenant.dailyRate || 0;
         const totalCost = nights * rate;
+        if (!Number.isFinite(nights) || nights <= 0 || totalCost <= 0) {
+            toast.error(t('common:errors.validAmount'));
+            return;
+        }
 
         try {
             const batch = writeBatch(db);
@@ -373,16 +398,32 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
         const tenant = tenants.find(t => t.id === tenantId);
         if (!tenant) return;
 
-        await updateDoc(doc(db, "tenants", tenantId), {
-            balance: increment(-amount),
-            payments: arrayUnion(buildPayment(amount, method)),
-        });
-
+        // Close the modals first so they can't be re-submitted while the
+        // ledger write is in flight.
         setShowCardModal(false);
         setShowMobileMoneyModal(false);
-        setPaymentAmount("");
-        setSelectedTenantId(null);
-        toast.success(t('payments.successful'));
+        try {
+            await updateDoc(doc(db, "tenants", tenantId), {
+                balance: increment(-amount),
+                payments: arrayUnion(buildPayment(amount, method)),
+            });
+            setPaymentAmount("");
+            setSelectedTenantId(null);
+            toast.success(t('payments.successful'));
+        } catch (error) {
+            toast.error(t('payments.failed', { message: (error as Error).message }));
+        }
+    };
+
+    /** Open the card / mobile-money modal only for a valid positive amount. */
+    const openOnlinePayment = (kind: 'card' | 'mobile') => {
+        const amount = parseFloat(paymentAmount);
+        if (isNaN(amount) || amount <= 0) {
+            toast.error(t('common:errors.validAmount'));
+            return;
+        }
+        if (kind === 'card') setShowCardModal(true);
+        else setShowMobileMoneyModal(true);
     };
 
     // --- APPLICATION ACTIONS ---
@@ -403,9 +444,9 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
                 ownerId: user.uid,
                 propertyId: selectedPropertyId,
                 name: appName,
-                email: appEmail,
+                email: normalizeEmail(appEmail),
                 phone: appPhone,
-                income: parseFloat(appIncome),
+                income: parseFloat(appIncome) || 0,
                 desiredUnit: appUnit,
                 status: 'pending'
             });
@@ -436,7 +477,7 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
                 ownerId: user.uid,
                 propertyId: approvalApp.propertyId || null,
                 name: approvalApp.name,
-                email: approvalApp.email,
+                email: normalizeEmail(approvalApp.email),
                 unit: approvalApp.desiredUnit,
                 phone: approvalApp.phone,
                 monthlyRent: rent,
@@ -472,6 +513,11 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
     // --- LISTING ACTIONS ---
     const handleAddListing = async (e: React.FormEvent) => {
         e.preventDefault();
+        const rentVal = parseFloat(listingRent);
+        if (isNaN(rentVal) || rentVal <= 0) {
+            toast.error(t('common:errors.validAmount'));
+            return;
+        }
         setIsAddingListing(true);
         try {
             await addDoc(collection(db, "listings"), {
@@ -479,7 +525,7 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
                 propertyId: selectedPropertyId !== 'all' ? selectedPropertyId : null,
                 title: listingTitle,
                 description: listingDesc,
-                rent: parseFloat(listingRent),
+                rent: rentVal,
                 unit: listingUnit,
                 available: true,
                 dateAdded: new Date().toLocaleDateString()
@@ -526,14 +572,25 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
             return;
         }
 
+        const amountVal = parseFloat(expenseAmount);
+        if (isNaN(amountVal) || amountVal <= 0) {
+            toast.error(t('common:errors.validAmount'));
+            return;
+        }
+
         setIsAddingExpense(true);
         try {
             await addDoc(collection(db, "expenses"), {
                 ownerId: user.uid,
-                amount: parseFloat(expenseAmount),
+                // Without this the expense vanished whenever a property
+                // filter was active.
+                propertyId: selectedPropertyId !== 'all' ? selectedPropertyId : null,
+                amount: amountVal,
                 description: expenseDesc,
                 category: expenseCat,
-                date: new Date().toLocaleDateString()
+                date: new Date().toLocaleDateString(),
+                // Locale-independent timestamp — reports filter on this.
+                createdAt: Date.now(),
             });
             setExpenseAmount(""); setExpenseDesc(""); setExpenseCat('Maintenance');
             setIsExpenseFormOpen(false);
@@ -570,13 +627,15 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
         try {
             await addDoc(collection(db, "repairs"), {
                 ownerId: user.uid,
+                propertyId: tenant.propertyId ?? null,
                 tenantId: tenant.id,
                 tenantName: tenant.name,
                 unit: tenant.unit,
                 issue: repairIssue,
                 priority: repairPriority,
                 status: 'Open',
-                dateReported: new Date().toLocaleDateString()
+                dateReported: new Date().toLocaleDateString(),
+                createdAt: Date.now(),
             });
             setRepairIssue(""); setRepairPriority('Medium'); setRepairTenantId("");
             setIsRepairFormOpen(false);
@@ -659,30 +718,39 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
     const handleUndoBilling = async (entry: BillingHistoryEntry) => {
         if (!window.confirm(t('reports.undoConfirm'))) return;
         try {
-            const batch = writeBatch(db);
+            // A batch fails entirely if it updates a doc that no longer
+            // exists, so only reverse charges for tenants still on file.
+            const existingIds = new Set(tenants.map(tn => tn.id));
+            let reversals: { tenantId: string; amount: number }[];
 
             if (entry.tenantSnapshots && entry.tenantSnapshots.length > 0) {
                 // Modern path: reverse exactly the deltas we recorded.
                 // Safe against new tenants since the run and against rent changes.
-                entry.tenantSnapshots.forEach((snap) => {
-                    batch.update(doc(db, "tenants", snap.tenantId), {
-                        balance: increment(-snap.rentAdded),
-                    });
-                });
+                reversals = entry.tenantSnapshots
+                    .filter(snap => existingIds.has(snap.tenantId))
+                    .map(snap => ({ tenantId: snap.tenantId, amount: snap.rentAdded }));
             } else {
                 // Legacy path: pre-Feb-2026 records have no snapshot array.
                 // Best-effort reversal using current state — warn the user.
                 console.warn('Undoing legacy billing entry without tenantSnapshots; deltas approximate.');
-                const longTermTenants = tenants.filter(t => t.type !== 'short-term' && t.monthlyRent > 0);
-                longTermTenants.forEach((tenant) => {
-                    batch.update(doc(db, "tenants", tenant.id), {
-                        balance: increment(-tenant.monthlyRent),
-                    });
-                });
+                reversals = tenants
+                    .filter(tn => tn.type !== 'short-term' && tn.monthlyRent > 0)
+                    .map(tn => ({ tenantId: tn.id, amount: tn.monthlyRent }));
             }
 
-            batch.delete(doc(db, "billingHistory", entry.id));
-            await batch.commit();
+            // Delete the history doc in the first batch so a retry after a
+            // partial failure can't reverse the same charges twice.
+            const CHUNK = 450;
+            for (let i = 0; i === 0 || i < reversals.length; i += CHUNK) {
+                const batch = writeBatch(db);
+                if (i === 0) batch.delete(doc(db, "billingHistory", entry.id));
+                reversals.slice(i, i + CHUNK).forEach((r) => {
+                    batch.update(doc(db, "tenants", r.tenantId), {
+                        balance: increment(-r.amount),
+                    });
+                });
+                await batch.commit();
+            }
             toast.success(t('reports.undoSuccess'));
         } catch (error) {
             toast.error(t('reports.undoFailed', { message: (error as Error).message }));
@@ -742,9 +810,15 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
 
     // --- WHATSAPP REMINDER ---
     const sendWhatsAppReminder = (tenant: Tenant) => {
+        // wa.me only accepts digits (country code included, no "+" or spaces).
+        const phone = (tenant.phone ?? '').replace(/\D/g, '');
+        if (!phone) {
+            toast.error(t('whatsapp.noPhone'));
+            return;
+        }
         const amount = tenant.balance > 0 ? tenant.balance : 0;
         const text = t('whatsapp.reminder', { name: tenant.name, amount: amount.toLocaleString() });
-        const url = `https://wa.me/${tenant.phone}?text=${encodeURIComponent(text)}`;
+        const url = `https://wa.me/${phone}?text=${encodeURIComponent(text)}`;
         window.open(url, '_blank');
     };
 
@@ -788,7 +862,7 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
         doc.text(t('receipt.landlordSignature'), 20, 130);
 
         // Save File
-        doc.save(`receipt_${viewingTenant.name}_${payment.date}.pdf`);
+        doc.save(`receipt_${viewingTenant.name}_${payment.date}.pdf`.replace(/[\\/:*?"<>|\s]+/g, '-'));
     };
 
     // --- EMAIL RECEIPT ---
@@ -977,9 +1051,11 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
                                 <ResponsiveContainer width="100%" height={300}>
                                     <BarChart data={(() => {
                                         const months: { [key: string]: number } = {};
+                                        const today = new Date();
                                         for (let i = 5; i >= 0; i--) {
-                                            const d = new Date();
-                                            d.setMonth(d.getMonth() - i);
+                                            // Anchor on the 1st: setMonth() on the 29th–31st
+                                            // overflows into the next month and skips one.
+                                            const d = new Date(today.getFullYear(), today.getMonth() - i, 1);
                                             const key = `${d.getMonth() + 1}/${d.getFullYear()}`;
                                             months[key] = 0;
                                         }
@@ -1122,8 +1198,8 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
                                                     />
                                                     <div className="action-grid">
                                                         <button onClick={() => handlePayment(tenant.id)} className="btn-secondary" style={{ flex: 1, fontSize: 'clamp(0.8rem, 2vw, 0.9rem)', padding: 'clamp(10px, 2.5vw, 12px)' }}>{t('tenants.cash')}</button>
-                                                        <button onClick={() => setShowCardModal(true)} className="btn-primary" style={{ flex: 1, background: '#6772e5', fontSize: 'clamp(0.8rem, 2vw, 0.9rem)', padding: 'clamp(10px, 2.5vw, 12px)' }}>{t('tenants.card')}</button>
-                                                        <button onClick={() => setShowMobileMoneyModal(true)} className="btn-primary" style={{ flex: 1, background: '#FFCC00', color: '#000', fontSize: 'clamp(0.8rem, 2vw, 0.9rem)', padding: 'clamp(10px, 2.5vw, 12px)' }}>{t('tenants.mobile')}</button>
+                                                        <button onClick={() => openOnlinePayment('card')} className="btn-primary" style={{ flex: 1, background: '#6772e5', fontSize: 'clamp(0.8rem, 2vw, 0.9rem)', padding: 'clamp(10px, 2.5vw, 12px)' }}>{t('tenants.card')}</button>
+                                                        <button onClick={() => openOnlinePayment('mobile')} className="btn-primary" style={{ flex: 1, background: '#FFCC00', color: '#000', fontSize: 'clamp(0.8rem, 2vw, 0.9rem)', padding: 'clamp(10px, 2.5vw, 12px)' }}>{t('tenants.mobile')}</button>
                                                     </div>
 
                                                     <div className="action-row" style={{ marginTop: '5px', width: '100%', gap: 'clamp(6px, 2vw, 8px)' }}>
@@ -1328,7 +1404,7 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
                             ))}
                         </div>
                     </div>
-                ) : (
+                ) : activeTab === 'repairs' ? (
                     <div className="repairs-tab">
                         <div className="add-tenant-section">
                             {!isRepairFormOpen ? (
@@ -1378,7 +1454,7 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
                             ))}
                         </div>
                     </div>
-                )}
+                ) : null}
 
                 {activeTab === 'reports' && (
                     <FinancialReports
@@ -1401,10 +1477,10 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
                             {viewingTenant.payments && viewingTenant.payments.length > 0 ? (
                                 <ul className="payment-history">
                                     {[...viewingTenant.payments].reverse().map((p) => (
-                                        <li key={p.id} style={{ alignItems: 'center' }}>
+                                        <li key={p.uid ?? p.id} style={{ alignItems: 'center' }}>
                                             <div>
                                                 <div style={{ fontWeight: 'bold' }}>{p.date}</div>
-                                                <div style={{ color: 'green' }}>+{p.amount} CFA</div>
+                                                <div style={{ color: 'green' }}>+{p.amount.toLocaleString()} CFA</div>
                                                 <div style={{ fontSize: '0.8rem', color: '#666' }}>{p.method}</div>
                                             </div>
                                             <button

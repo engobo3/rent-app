@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import type { Tenant, RepairRequest, Payment } from './types';
 import { db } from './firebase';
 import { collection, query, where, addDoc, onSnapshot, updateDoc, deleteDoc, doc, arrayUnion, arrayRemove, increment } from 'firebase/firestore';
+import { recordTime } from './dateUtils';
 
 /**
  * Build a Payment object with a unique `uid` so two near-simultaneous writes
@@ -40,6 +41,11 @@ export function TenantPortal({ tenant, onLogout }: TenantPortalProps) {
     const [showCardModal, setShowCardModal] = useState(false);
     const [showMobileMoneyModal, setShowMobileMoneyModal] = useState(false);
     const [paymentAmount, setPaymentAmount] = useState('');
+    // Amount locked in when a payment modal opens. The modals must NOT read
+    // a value derived from the live balance: the balance drops the moment
+    // the payment is recorded, which used to re-render the card modal with
+    // a new amount and fire a bogus second PaymentIntent request.
+    const [checkoutAmount, setCheckoutAmount] = useState(0);
 
     // Lease Signing State
     const [showSignaturePad, setShowSignaturePad] = useState(false);
@@ -65,8 +71,12 @@ export function TenantPortal({ tenant, onLogout }: TenantPortalProps) {
                 id: d.id,
                 ...d.data()
             } as RepairRequest));
-            repairsList.sort((a, b) => new Date(b.dateReported).getTime() - new Date(a.dateReported).getTime());
+            // Newest first. `dateReported` is a locale string, so sort on the
+            // numeric timestamp (with a locale-aware fallback for old docs).
+            repairsList.sort((a, b) => recordTime(b, b.dateReported) - recordTime(a, a.dateReported));
             setRepairs(repairsList);
+        }, (err) => {
+            console.error('repairs snapshot error:', err);
         });
 
         return () => unsubRepairs();
@@ -79,7 +89,19 @@ export function TenantPortal({ tenant, onLogout }: TenantPortalProps) {
         return isNaN(amt) || amt <= 0 ? 0 : Math.min(amt, tenant.balance);
     };
 
+    const openPayment = (kind: 'card' | 'mobile') => {
+        const amount = getPaymentAmount();
+        if (amount <= 0) return;
+        setCheckoutAmount(amount);
+        if (kind === 'card') setShowCardModal(true);
+        else setShowMobileMoneyModal(true);
+    };
+
     const handlePaymentSuccess = async (amount: number, method: string) => {
+        // Close the modals before writing so the charge can't be submitted
+        // twice while the ledger update is in flight.
+        setShowCardModal(false);
+        setShowMobileMoneyModal(false);
         try {
             const payment = buildPayment(amount, method);
             // Use Firestore `increment` so two quick clicks both decrement
@@ -91,8 +113,6 @@ export function TenantPortal({ tenant, onLogout }: TenantPortalProps) {
             });
 
             toast.success(t('payment.success', { amount: amount.toLocaleString() }));
-            setShowCardModal(false);
-            setShowMobileMoneyModal(false);
             setPaymentAmount('');
         } catch (e) {
             console.error(e);
@@ -106,6 +126,9 @@ export function TenantPortal({ tenant, onLogout }: TenantPortalProps) {
         try {
             const newRepair: Omit<RepairRequest, 'id'> = {
                 ownerId: tenant.ownerId,
+                // Carry the property so the landlord's property filter
+                // doesn't hide tenant-reported repairs.
+                ...(tenant.propertyId ? { propertyId: tenant.propertyId } : {}),
                 tenantId: tenant.id,
                 tenantName: tenant.name,
                 unit: tenant.unit,
@@ -113,6 +136,7 @@ export function TenantPortal({ tenant, onLogout }: TenantPortalProps) {
                 priority: repairPriority,
                 status: 'Open',
                 dateReported: new Date().toLocaleDateString(),
+                createdAt: Date.now(),
             };
             await addDoc(collection(db, "repairs"), newRepair);
             toast.success(t('maintenance.submitted'));
@@ -339,8 +363,8 @@ export function TenantPortal({ tenant, onLogout }: TenantPortalProps) {
                                         </div>
                                     </div>
                                     <div style={{ display: 'flex', gap: 'clamp(10px, 2.5vw, 12px)', justifyContent: 'center', flexWrap: 'wrap' }}>
-                                        <button className="btn-primary" onClick={() => setShowCardModal(true)} disabled={!paymentAmount || parseFloat(paymentAmount) <= 0 || parseFloat(paymentAmount) > tenant.balance} style={{ padding: 'clamp(12px, 3vw, 15px) clamp(20px, 4vw, 30px)', fontSize: 'clamp(0.85rem, 2.5vw, 1rem)', flex: '1 1 auto', minWidth: 'clamp(120px, 25vw, 140px)' }}>{t('balance.payWithCard')}</button>
-                                        <button className="btn-primary" style={{ background: '#FFCC00', color: 'black', padding: 'clamp(12px, 3vw, 15px) clamp(20px, 4vw, 30px)', fontSize: 'clamp(0.85rem, 2.5vw, 1rem)', flex: '1 1 auto', minWidth: 'clamp(120px, 25vw, 140px)' }} disabled={!paymentAmount || parseFloat(paymentAmount) <= 0 || parseFloat(paymentAmount) > tenant.balance} onClick={() => setShowMobileMoneyModal(true)}>{t('balance.mobileMoney')}</button>
+                                        <button className="btn-primary" onClick={() => openPayment('card')} disabled={!paymentAmount || parseFloat(paymentAmount) <= 0 || parseFloat(paymentAmount) > tenant.balance} style={{ padding: 'clamp(12px, 3vw, 15px) clamp(20px, 4vw, 30px)', fontSize: 'clamp(0.85rem, 2.5vw, 1rem)', flex: '1 1 auto', minWidth: 'clamp(120px, 25vw, 140px)' }}>{t('balance.payWithCard')}</button>
+                                        <button className="btn-primary" style={{ background: '#FFCC00', color: 'black', padding: 'clamp(12px, 3vw, 15px) clamp(20px, 4vw, 30px)', fontSize: 'clamp(0.85rem, 2.5vw, 1rem)', flex: '1 1 auto', minWidth: 'clamp(120px, 25vw, 140px)' }} disabled={!paymentAmount || parseFloat(paymentAmount) <= 0 || parseFloat(paymentAmount) > tenant.balance} onClick={() => openPayment('mobile')}>{t('balance.mobileMoney')}</button>
                                     </div>
                                 </div>
                             </div>
@@ -409,7 +433,7 @@ export function TenantPortal({ tenant, onLogout }: TenantPortalProps) {
                                     {[...tenant.payments]
                                         .sort((a, b) => b.id - a.id)
                                         .map(payment => (
-                                            <div key={payment.id} style={{
+                                            <div key={payment.uid ?? payment.id} style={{
                                                 display: 'flex',
                                                 justifyContent: 'space-between',
                                                 alignItems: 'center',
@@ -603,19 +627,19 @@ export function TenantPortal({ tenant, onLogout }: TenantPortalProps) {
             )}
             {showCardModal && (
                 <PaymentModal
-                    amount={getPaymentAmount()}
+                    amount={checkoutAmount}
                     tenantId={tenant.id}
-                    onSuccess={() => handlePaymentSuccess(getPaymentAmount(), 'Credit Card')}
+                    onSuccess={() => handlePaymentSuccess(checkoutAmount, 'Credit Card')}
                     onCancel={() => setShowCardModal(false)}
                 />
             )}
             {showMobileMoneyModal && (
                 <MobileMoneyModal
-                    amount={getPaymentAmount()}
+                    amount={checkoutAmount}
                     tenantId={tenant.id}
                     tenantEmail={tenant.email}
                     tenantName={tenant.name}
-                    onSuccess={() => handlePaymentSuccess(getPaymentAmount(), 'Mobile Money')}
+                    onSuccess={() => handlePaymentSuccess(checkoutAmount, 'Mobile Money')}
                     onCancel={() => setShowMobileMoneyModal(false)}
                 />
             )}

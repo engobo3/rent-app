@@ -182,7 +182,8 @@
     "confirm": "Commencer un nouveau mois ? Ceci ajoute le loyer à TOUS les soldes.",
     "success": "Nouveau mois commencé ! Loyer ajouté.",
     "failed": "Échec du démarrage du mois : {{message}}",
-    "alreadyBilled": "Le loyer a déjà été ajouté ce mois-ci."
+    "alreadyBilled": "Le loyer a déjà été ajouté ce mois-ci.",
+    "noTenants": "Aucun locataire longue durée à facturer."
   },
   "receipt": {
     "title": "REÇU DE LOYER",
@@ -233,6 +234,7 @@
     "undoFailed": "Échec de l'annulation : {{message}}"
   },
   "whatsapp": {
-    "reminder": "Bonjour {{name}}, ceci est un rappel amical que votre loyer de {{amount}} CFA est dû. Veuillez payer au plus tôt."
+    "reminder": "Bonjour {{name}}, ceci est un rappel amical que votre loyer de {{amount}} CFA est dû. Veuillez payer au plus tôt.",
+    "noPhone": "Ce locataire n'a pas de numéro de téléphone enregistré."
   }
 }
