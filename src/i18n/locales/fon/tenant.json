@@ -67,6 +67,9 @@
     "signButton": "Sɔ́ Alɔ Dó Akɔwé"
   },
   "paymentModal": {
+    "notCompleted": "Le paiement n'a pas encore été confirmé. Vous n'avez pas été débité deux fois — veuillez réessayer dans un instant.",
+    "recordFailed": "Votre carte a été débitée mais nous n'avons pas pu mettre à jour votre solde. Appuyez sur Réessayer — vous ne serez pas débité à nouveau. Référence : {{reference}}",
+    "retryRecord": "Réessayer",
     "cardPayment": "Sísú Kpo Carte Kpo",
     "charging": "Akwɛ : {{amount}} CFA",
     "pay": "Sú {{amount}} CFA",
@@ -75,6 +78,9 @@
     "unexpectedError": "Afɔɖóte ɖé tíìn."
   },
   "mobileMoneyModal": {
+    "verifying": "Vérification de votre paiement...",
+    "verifyFailed": "Nous n'avons pas encore pu vérifier votre paiement. Appuyez sur Réessayer — vous ne serez pas débité à nouveau. Référence : {{reference}}",
+    "retryVerify": "Réessayer la vérification",
     "title": "Sísú Mobile Money",
     "amountToPay": "Akwɛ Bo Na Sú :",
     "securePayment": "Sísú ewu gbɔn FedaPay (MTN/Moov).",

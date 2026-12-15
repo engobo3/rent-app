@@ -394,25 +394,14 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
         }
     };
 
-    const handlePaymentSuccess = async (tenantId: string, amount: number, method: string = 'Credit Card') => {
-        const tenant = tenants.find(t => t.id === tenantId);
-        if (!tenant) return;
-
-        // Close the modals first so they can't be re-submitted while the
-        // ledger write is in flight.
+    // Online payments are verified with the provider and credited by a
+    // Cloud Function before the modal calls this — nothing to write here.
+    const handlePaymentSuccess = () => {
         setShowCardModal(false);
         setShowMobileMoneyModal(false);
-        try {
-            await updateDoc(doc(db, "tenants", tenantId), {
-                balance: increment(-amount),
-                payments: arrayUnion(buildPayment(amount, method)),
-            });
-            setPaymentAmount("");
-            setSelectedTenantId(null);
-            toast.success(t('payments.successful'));
-        } catch (error) {
-            toast.error(t('payments.failed', { message: (error as Error).message }));
-        }
+        setPaymentAmount("");
+        setSelectedTenantId(null);
+        toast.success(t('payments.successful'));
     };
 
     /** Open the card / mobile-money modal only for a valid positive amount. */
@@ -1219,7 +1208,7 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
                                                         <PaymentModal
                                                             amount={parseFloat(paymentAmount)}
                                                             tenantId={tenant.id}
-                                                            onSuccess={() => handlePaymentSuccess(tenant.id, parseFloat(paymentAmount), 'Credit Card')}
+                                                            onSuccess={handlePaymentSuccess}
                                                             onCancel={() => setShowCardModal(false)}
                                                         />
                                                     )}
@@ -1229,7 +1218,7 @@ export function LandlordDashboard({ user, onLogout }: LandlordDashboardProps) {
                                                             tenantId={tenant.id}
                                                             tenantEmail={tenant.email}
                                                             tenantName={tenant.name}
-                                                            onSuccess={() => handlePaymentSuccess(tenant.id, parseFloat(paymentAmount), 'Mobile Money')}
+                                                            onSuccess={handlePaymentSuccess}
                                                             onCancel={() => setShowMobileMoneyModal(false)}
                                                         />
                                                     )}

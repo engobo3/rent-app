@@ -67,6 +67,9 @@
     "signButton": "Signer le Contrat"
   },
   "paymentModal": {
+    "notCompleted": "Le paiement n'a pas encore été confirmé. Vous n'avez pas été débité deux fois — veuillez réessayer dans un instant.",
+    "recordFailed": "Votre carte a été débitée mais nous n'avons pas pu mettre à jour votre solde. Appuyez sur Réessayer — vous ne serez pas débité à nouveau. Référence : {{reference}}",
+    "retryRecord": "Réessayer",
     "cardPayment": "Paiement par Carte",
     "charging": "Montant : {{amount}} CFA",
     "pay": "Payer {{amount}} CFA",
@@ -75,6 +78,9 @@
     "unexpectedError": "Une erreur inattendue s'est produite."
   },
   "mobileMoneyModal": {
+    "verifying": "Vérification de votre paiement...",
+    "verifyFailed": "Nous n'avons pas encore pu vérifier votre paiement. Appuyez sur Réessayer — vous ne serez pas débité à nouveau. Référence : {{reference}}",
+    "retryVerify": "Réessayer la vérification",
     "title": "Paiement Mobile Money",
     "amountToPay": "Montant à Payer :",
     "securePayment": "Paiement sécurisé via FedaPay (MTN/Moov).",

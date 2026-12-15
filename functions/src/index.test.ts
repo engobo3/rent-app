@@ -1,4 +1,4 @@
-import { createPaymentIntent, scheduledMonthlyBilling, generateListingDescription, emailReceipt, billingMonthFor } from './index';
+import { createPaymentIntent, scheduledMonthlyBilling, generateListingDescription, emailReceipt, billingMonthFor, confirmCardPayment, confirmMobileMoneyPayment } from './index';
 import Stripe from 'stripe';
 
 // ─── Firestore mock surface ───────────────────────────────────────────────
@@ -60,7 +60,7 @@ jest.mock('firebase-admin', () => ({
   initializeApp: jest.fn(),
   firestore: Object.assign(
     jest.fn(() => mockFirestore),
-    { FieldValue: { increment: (n: number) => fieldValueIncrement(n) } },
+    { FieldValue: { increment: (n: number) => fieldValueIncrement(n), arrayUnion: (v: unknown) => ({ __arrayUnion: v }) } },
   ),
 }));
 
@@ -70,6 +70,7 @@ jest.mock('stripe', () => {
   const mStripe = {
     paymentIntents: {
       create: jest.fn(),
+      retrieve: jest.fn(),
     },
   };
   return jest.fn(() => mStripe);
@@ -310,6 +311,148 @@ describe('Cloud Functions', () => {
           authedRequest({ tenantId: 't1', amount: 1000, date: 'today', paymentId: 'p' }),
         ),
       ).rejects.toThrow(/Failed to send email/);
+    });
+  });
+
+  // ─── Server-side payment recording ──────────────────────────────────────
+
+  /**
+   * Run the ledger transaction against a stubbed tx. `alreadyProcessed`
+   * controls whether the idempotency doc exists.
+   */
+  function stubLedgerTransaction(alreadyProcessed = false) {
+    const tx = {
+      get: jest.fn()
+        .mockResolvedValueOnce({ exists: alreadyProcessed })
+        .mockResolvedValueOnce({ exists: true, data: () => ({ ownerId: 'landlord-1' }) }),
+      create: jest.fn(),
+      update: jest.fn(),
+      set: jest.fn(),
+    };
+    mockFirestore.runTransaction.mockImplementationOnce(async (fn: (t: unknown) => Promise<unknown>) => fn(tx));
+    return tx;
+  }
+
+  describe('confirmCardPayment', () => {
+    const call = confirmCardPayment as unknown as (req: unknown) => Promise<unknown>;
+    const retrieve = () => {
+      const stripeInstance = new (Stripe as unknown as new (...args: unknown[]) => Stripe)('k', { apiVersion: '2025-12-15.clover' });
+      return stripeInstance.paymentIntents.retrieve as jest.Mock;
+    };
+    const tenant = { ownerId: 'landlord-1', email: 'caller@example.com', balance: 5000 };
+
+    it('credits the amount Stripe received, not anything the client says', async () => {
+      stubTenantGet(tenant);
+      retrieve().mockResolvedValue({ id: 'pi_abc', status: 'succeeded', currency: 'xof', amount_received: 4000, metadata: { tenantId: 't1' } });
+      const tx = stubLedgerTransaction();
+
+      const result = await call(authedRequest({ tenantId: 't1', paymentIntentId: 'pi_abc', amount: 999999 }));
+
+      expect(result).toEqual({ amount: 4000, alreadyRecorded: false });
+      expect(mockFirestore.doc).toHaveBeenCalledWith('stripe_pi_abc');
+      expect(tx.create).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ tenantId: 't1', amount: 4000, provider: 'stripe' }));
+      expect(tx.update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+        balance: { __increment: -4000 },
+        payments: { __arrayUnion: expect.objectContaining({ amount: 4000, method: 'Credit Card', uid: 'stripe:pi_abc', verified: true }) },
+      }));
+    });
+
+    it('never credits the same PaymentIntent twice', async () => {
+      stubTenantGet(tenant);
+      retrieve().mockResolvedValue({ id: 'pi_abc', status: 'succeeded', currency: 'xof', amount_received: 4000, metadata: { tenantId: 't1' } });
+      const tx = stubLedgerTransaction(true);
+
+      const result = await call(authedRequest({ tenantId: 't1', paymentIntentId: 'pi_abc' }));
+
+      expect(result).toEqual({ amount: 4000, alreadyRecorded: true });
+      expect(tx.update).not.toHaveBeenCalled();
+      expect(tx.create).not.toHaveBeenCalled();
+    });
+
+    it('rejects a PaymentIntent that has not succeeded', async () => {
+      stubTenantGet(tenant);
+      retrieve().mockResolvedValue({ id: 'pi_abc', status: 'requires_payment_method', currency: 'xof', amount_received: 0, metadata: { tenantId: 't1' } });
+
+      await expect(call(authedRequest({ tenantId: 't1', paymentIntentId: 'pi_abc' }))).rejects.toThrow(/not complete/);
+      expect(mockFirestore.runTransaction).not.toHaveBeenCalled();
+    });
+
+    it('rejects a PaymentIntent created for a different tenant', async () => {
+      stubTenantGet(tenant);
+      retrieve().mockResolvedValue({ id: 'pi_abc', status: 'succeeded', currency: 'xof', amount_received: 4000, metadata: { tenantId: 'someone-else' } });
+
+      await expect(call(authedRequest({ tenantId: 't1', paymentIntentId: 'pi_abc' }))).rejects.toThrow(/does not belong/);
+      expect(mockFirestore.runTransaction).not.toHaveBeenCalled();
+    });
+
+    it('rejects callers who are neither the tenant nor their landlord', async () => {
+      stubTenantGet({ ownerId: 'someone-else', email: 'other@example.com', balance: 5000 });
+
+      await expect(call(authedRequest({ tenantId: 't1', paymentIntentId: 'pi_abc' }))).rejects.toThrow(/Not authorized/);
+      expect(retrieve()).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('confirmMobileMoneyPayment', () => {
+    const call = confirmMobileMoneyPayment as unknown as (req: unknown) => Promise<unknown>;
+    const tenant = { ownerId: 'landlord-1', email: 'caller@example.com', balance: 5000 };
+    const fetchMock = jest.fn();
+    const realFetch = global.fetch;
+    beforeEach(() => { fetchMock.mockReset(); global.fetch = fetchMock as unknown as typeof fetch; });
+    afterAll(() => { global.fetch = realFetch; });
+
+    const fedapayReturns = (txn: Record<string, unknown>, wrapped = true) =>
+      fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => (wrapped ? { 'v1/transaction': txn } : txn) });
+
+    it('credits an approved transaction tagged with this tenant', async () => {
+      stubTenantGet(tenant);
+      fedapayReturns({ id: 987, status: 'approved', amount: 3000, custom_metadata: { tenantId: 't1' } });
+      const tx = stubLedgerTransaction();
+
+      const result = await call(authedRequest({ tenantId: 't1', transactionId: 987 }));
+
+      expect(fetchMock).toHaveBeenCalledWith(
+        'https://sandbox-api.fedapay.com/v1/transactions/987',
+        expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer mock-secret' }) }),
+      );
+      expect(result).toEqual({ amount: 3000, alreadyRecorded: false });
+      expect(mockFirestore.doc).toHaveBeenCalledWith('fedapay_987');
+      expect(tx.update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+        balance: { __increment: -3000 },
+        payments: { __arrayUnion: expect.objectContaining({ amount: 3000, method: 'Mobile Money', verified: true }) },
+      }));
+    });
+
+    it('accepts an unwrapped response body', async () => {
+      stubTenantGet(tenant);
+      fedapayReturns({ id: 987, status: 'approved', amount: 3000, custom_metadata: { tenantId: 't1' } }, false);
+      stubLedgerTransaction();
+
+      await expect(call(authedRequest({ tenantId: 't1', transactionId: '987' }))).resolves.toEqual({ amount: 3000, alreadyRecorded: false });
+    });
+
+    it('rejects a pending or declined transaction', async () => {
+      stubTenantGet(tenant);
+      fedapayReturns({ id: 987, status: 'pending', amount: 3000, custom_metadata: { tenantId: 't1' } });
+
+      await expect(call(authedRequest({ tenantId: 't1', transactionId: 987 }))).rejects.toThrow(/not complete/);
+      expect(mockFirestore.runTransaction).not.toHaveBeenCalled();
+    });
+
+    it('rejects a transaction tagged for another tenant (or untagged)', async () => {
+      stubTenantGet(tenant);
+      fedapayReturns({ id: 987, status: 'approved', amount: 3000, custom_metadata: { tenantId: 'other' } });
+      await expect(call(authedRequest({ tenantId: 't1', transactionId: 987 }))).rejects.toThrow(/does not belong/);
+
+      stubTenantGet(tenant);
+      fedapayReturns({ id: 988, status: 'approved', amount: 3000, custom_metadata: null });
+      await expect(call(authedRequest({ tenantId: 't1', transactionId: 988 }))).rejects.toThrow(/does not belong/);
+      expect(mockFirestore.runTransaction).not.toHaveBeenCalled();
+    });
+
+    it('rejects malformed transaction ids without calling FedaPay', async () => {
+      await expect(call(authedRequest({ tenantId: 't1', transactionId: '../customers' }))).rejects.toThrow(/transactionId/);
+      expect(fetchMock).not.toHaveBeenCalled();
     });
   });
 

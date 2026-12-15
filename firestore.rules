@@ -50,11 +50,11 @@ service cloud.firestore {
     /**
      * What a tenant may change on their own record:
      *   - sign the lease (leaseSignature / leaseSignedAt), or
-     *   - record ONE new payment whose amount equals the balance reduction.
      *   - cancel ONE payment (the portal's "Cancel" button), which can only
      *     put the balance back up.
-     * Everything else (rent, email, owner, deleting payments, arbitrary
-     * balance edits) is landlord/admin only.
+     * Tenants can NOT add payments or lower their balance: card and mobile
+     * money payments are credited by Cloud Functions only after the provider
+     * confirms them (confirmCardPayment / confirmMobileMoneyPayment).
      */
     function tenantSelfUpdateAllowed() {
       let changed = request.resource.data.diff(resource.data).affectedKeys();
@@ -63,13 +63,6 @@ service cloud.firestore {
       return changed.hasOnly(['balance', 'payments', 'leaseSignature', 'leaseSignedAt'])
         && (
           !changed.hasAny(['balance', 'payments'])
-          || (
-            changed.hasAll(['balance', 'payments'])
-            && newPayments.size() == oldPayments.size() + 1
-            && newPayments[newPayments.size() - 1].amount is number
-            && newPayments[newPayments.size() - 1].amount > 0
-            && request.resource.data.balance == resource.data.balance - newPayments[newPayments.size() - 1].amount
-          )
           || (
             changed.hasAll(['balance', 'payments'])
             && newPayments.size() == oldPayments.size() - 1
@@ -208,6 +201,12 @@ service cloud.firestore {
       // entry — that is how "Undo billing" in the reports tab works.
       allow update: if isAdmin();
       allow delete: if isAuthenticated() && (isOwner(resource.data.ownerId) || isAdmin());
+    }
+
+    // ─── Verified payment ledger (written by Cloud Functions only) ────
+    match /processedPayments/{paymentId} {
+      allow read: if isAuthenticated() && (isOwner(resource.data.ownerId) || isAdmin());
+      allow write: if false;
     }
 
     // ─── Rate-limit counters (internal use by Cloud Functions only) ───

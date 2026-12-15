@@ -1,6 +1,9 @@
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { FedaCheckoutButton } from 'fedapay-reactjs';
 import toast from 'react-hot-toast';
+import { httpsCallable } from 'firebase/functions';
+import { functions } from './firebase';
 
 interface MobileMoneyModalProps {
     amount: number;
@@ -9,12 +12,15 @@ interface MobileMoneyModalProps {
     tenantEmail: string;
     /** Display name passed to FedaPay (used on receipts / dashboard). */
     tenantName: string;
-    onSuccess: () => void;
+    /** Called with the amount the server verified and credited. */
+    onSuccess: (amount: number) => void;
     onCancel: () => void;
 }
 
-// Names FedaPay accepts as successful completion reasons.
-const SUCCESS_REASONS = new Set(['CHECKOUT_COMPLETED', 'TRANSACTION_APPROVED']);
+interface FedaPayCompletion {
+    reason?: unknown;
+    transaction?: { id?: number | string } | null;
+}
 
 export function MobileMoneyModal({
     amount,
@@ -25,6 +31,35 @@ export function MobileMoneyModal({
     onCancel,
 }: MobileMoneyModalProps) {
     const { t } = useTranslation(['tenant', 'common']);
+    const [isVerifying, setIsVerifying] = useState(false);
+    // Transaction whose verification failed (e.g. network) and can be retried
+    // without paying again.
+    const [unverifiedTxId, setUnverifiedTxId] = useState<string | null>(null);
+
+    /**
+     * The widget's "completed" signal is only a hint. The backend looks the
+     * transaction up with FedaPay and credits the tenant if — and only if —
+     * FedaPay reports it approved.
+     */
+    const verifyPayment = async (transactionId: string) => {
+        setIsVerifying(true);
+        try {
+            const confirm = httpsCallable<
+                { tenantId: string; transactionId: string },
+                { amount: number }
+            >(functions, 'confirmMobileMoneyPayment');
+            const result = await confirm({ tenantId, transactionId });
+            setUnverifiedTxId(null);
+            onSuccess(result.data?.amount ?? amount);
+        } catch (e) {
+            console.error('confirmMobileMoneyPayment failed:', e);
+            setUnverifiedTxId(transactionId);
+            toast.error(t('mobileMoneyModal.verifyFailed', { reference: transactionId }));
+        } finally {
+            setIsVerifying(false);
+        }
+    };
+
     // Sandbox public key — fine to ship in the client bundle. Swap to a
     // live key via env var when going to production.
     const PUBLIC_KEY = 'pk_sandbox_vE_32y3wM8336-72M7_315-L';
@@ -39,6 +74,9 @@ export function MobileMoneyModal({
         transaction: {
             amount,
             description: t('mobileMoneyModal.rentPayment', { tenantId }),
+            // Binds the FedaPay transaction to this tenant; the backend
+            // refuses to credit a transaction tagged for someone else.
+            custom_metadata: { tenantId },
         },
         currency: { iso: 'XOF' },
         customer: {
@@ -50,10 +88,13 @@ export function MobileMoneyModal({
             text: t('mobileMoneyModal.payButton', { amount: amount.toLocaleString() }),
             class: 'fedapay-button',
         },
-        onComplete: (resp: { reason: string }) => {
-            console.log('FedaPay Payment Response:', resp);
-            if (SUCCESS_REASONS.has(resp.reason)) {
-                onSuccess();
+        onComplete: (resp: FedaPayCompletion) => {
+            const dismissed = (window as unknown as { FedaPay?: { DIALOG_DISMISSED?: unknown } })
+                .FedaPay?.DIALOG_DISMISSED;
+            const txId = resp?.transaction?.id;
+            const wasDismissed = dismissed !== undefined && resp?.reason === dismissed;
+            if (txId !== undefined && txId !== null && !wasDismissed) {
+                void verifyPayment(String(txId));
                 return;
             }
             // Surface failure to the user instead of leaving the modal
@@ -88,7 +129,15 @@ export function MobileMoneyModal({
                     {t('mobileMoneyModal.amountToPay')} <strong>{amount.toLocaleString()} CFA</strong>
                 </p>
 
-                <FedaCheckoutButton options={checkoutEmbedOptions} />
+                {isVerifying ? (
+                    <p style={{ textAlign: 'center', fontWeight: 600 }}>{t('mobileMoneyModal.verifying')}</p>
+                ) : unverifiedTxId ? (
+                    <button type="button" className="fedapay-button" onClick={() => verifyPayment(unverifiedTxId)}>
+                        {t('mobileMoneyModal.retryVerify')}
+                    </button>
+                ) : (
+                    <FedaCheckoutButton options={checkoutEmbedOptions} />
+                )}
 
                 <p style={{ fontSize: '0.8rem', color: '#666', marginTop: '15px' }}>
                     {t('mobileMoneyModal.securePayment')}

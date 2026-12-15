@@ -67,6 +67,9 @@
     "signButton": "Sign Lease"
   },
   "paymentModal": {
+    "notCompleted": "The payment has not been confirmed yet. You have not been charged twice — please try again shortly.",
+    "recordFailed": "Your card was charged but we could not update your balance. Tap Retry — you will not be charged again. Reference: {{reference}}",
+    "retryRecord": "Retry",
     "cardPayment": "Card Payment",
     "charging": "Charging: {{amount}} CFA",
     "pay": "Pay {{amount}} CFA",
@@ -75,6 +78,9 @@
     "unexpectedError": "An unexpected error occurred."
   },
   "mobileMoneyModal": {
+    "verifying": "Verifying your payment...",
+    "verifyFailed": "We could not verify your payment yet. Tap Retry — you will not be charged again. Reference: {{reference}}",
+    "retryVerify": "Retry verification",
     "title": "Mobile Money Payment",
     "amountToPay": "Amount to Pay:",
     "securePayment": "Secure payment via FedaPay (MTN/Moov).",

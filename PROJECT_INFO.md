@@ -79,6 +79,8 @@ All rules in `firestore.rules`. Helper functions: `isAuthenticated()`, `isAdmin(
 | Function | Type | Secrets | Purpose |
 |---|---|---|---|
 | `createPaymentIntent` | `onCall` | `STRIPE_SECRET_KEY` | Creates Stripe PaymentIntent in **XOF (zero-decimal)** |
+| `confirmCardPayment` | `onCall` | `STRIPE_SECRET_KEY` | Verifies a PaymentIntent with Stripe, then credits the tenant (idempotent via `processedPayments`) |
+| `confirmMobileMoneyPayment` | `onCall` | `FEDAPAY_SECRET_KEY` | Verifies a FedaPay transaction, then credits the tenant |
 | `generateListingDescription` | `onCall` | `OPENAI_API_KEY` | GPT-3.5-turbo writes French listing copy (with fallback if AI fails) |
 | `emailReceipt` | `onCall` | `EMAIL_USER`, `EMAIL_PASS` | Sends HTML payment receipt via Gmail SMTP |
 | `scheduledMonthlyBilling` | `onSchedule` (`0 0 1 * *`, Africa/Porto-Novo) | — | Adds `monthlyRent` to long-term tenant balances on the 1st; double-billing protection via `billingHistory` lookup |
@@ -91,6 +93,9 @@ Set via `firebase functions:secrets:set <NAME>`:
 - `OPENAI_API_KEY`
 - `EMAIL_USER` (Gmail address)
 - `EMAIL_PASS` (Gmail app password)
+- `FEDAPAY_SECRET_KEY` (FedaPay secret key matching the public key in `MobileMoneyModal.tsx`)
+
+**Online payments are recorded server-side only.** The browser never writes `balance`/`payments` for card or mobile money; rules forbid it for tenants.
 
 **XOF is zero-decimal** — don't multiply by 100 when creating Stripe charges.
 

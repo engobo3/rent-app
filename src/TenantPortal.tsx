@@ -2,25 +2,9 @@ import { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { Tenant, RepairRequest, Payment } from './types';
 import { db } from './firebase';
-import { collection, query, where, addDoc, onSnapshot, updateDoc, deleteDoc, doc, arrayUnion, arrayRemove, increment } from 'firebase/firestore';
+import { collection, query, where, addDoc, onSnapshot, updateDoc, deleteDoc, doc, arrayRemove, increment } from 'firebase/firestore';
 import { recordTime } from './dateUtils';
 
-/**
- * Build a Payment object with a unique `uid` so two near-simultaneous writes
- * with otherwise-identical data aren't deduplicated by `arrayUnion`'s
- * deep-equality semantics.
- */
-function buildPayment(amount: number, method: string): Payment {
-    return {
-        id: Date.now(),
-        uid: typeof crypto !== 'undefined' && 'randomUUID' in crypto
-            ? crypto.randomUUID()
-            : `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`,
-        amount,
-        date: new Date().toLocaleDateString(),
-        method,
-    };
-}
 import toast, { Toaster } from 'react-hot-toast';
 import { PaymentModal } from './PaymentModal';
 import { MobileMoneyModal } from './MobileMoneyModal';
@@ -97,27 +81,14 @@ export function TenantPortal({ tenant, onLogout }: TenantPortalProps) {
         else setShowMobileMoneyModal(true);
     };
 
-    const handlePaymentSuccess = async (amount: number, method: string) => {
-        // Close the modals before writing so the charge can't be submitted
-        // twice while the ledger update is in flight.
+    // The payment modals only call this after the backend has verified the
+    // charge with the provider and credited the balance itself — the portal
+    // never writes `balance` or `payments` for an online payment.
+    const handlePaymentSuccess = (amount: number) => {
         setShowCardModal(false);
         setShowMobileMoneyModal(false);
-        try {
-            const payment = buildPayment(amount, method);
-            // Use Firestore `increment` so two quick clicks both decrement
-            // the balance correctly instead of computing against the same
-            // stale `tenant.balance` snapshot from props.
-            await updateDoc(doc(db, "tenants", tenant.id), {
-                balance: increment(-amount),
-                payments: arrayUnion(payment)
-            });
-
-            toast.success(t('payment.success', { amount: amount.toLocaleString() }));
-            setPaymentAmount('');
-        } catch (e) {
-            console.error(e);
-            toast.error(t('payment.failed', { message: (e as Error).message }));
-        }
+        setPaymentAmount('');
+        toast.success(t('payment.success', { amount: amount.toLocaleString() }));
     };
 
     const handleReportRepair = async (e: React.FormEvent) => {
@@ -629,7 +600,7 @@ export function TenantPortal({ tenant, onLogout }: TenantPortalProps) {
                 <PaymentModal
                     amount={checkoutAmount}
                     tenantId={tenant.id}
-                    onSuccess={() => handlePaymentSuccess(checkoutAmount, 'Credit Card')}
+                    onSuccess={handlePaymentSuccess}
                     onCancel={() => setShowCardModal(false)}
                 />
             )}
@@ -639,7 +610,7 @@ export function TenantPortal({ tenant, onLogout }: TenantPortalProps) {
                     tenantId={tenant.id}
                     tenantEmail={tenant.email}
                     tenantName={tenant.name}
-                    onSuccess={() => handlePaymentSuccess(checkoutAmount, 'Mobile Money')}
+                    onSuccess={handlePaymentSuccess}
                     onCancel={() => setShowMobileMoneyModal(false)}
                 />
             )}

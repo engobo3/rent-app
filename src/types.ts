@@ -11,6 +11,8 @@ export interface Payment {
     amount: number;
     date: string;
     method: string;
+    /** True when a Cloud Function recorded it after confirming with the payment provider. */
+    verified?: boolean;
 }
 
 export interface Tenant {
